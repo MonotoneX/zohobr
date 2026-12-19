@@ -188,12 +188,6 @@ impl Config {
         Ok(())
     }
 
-    pub fn find_account(&self, email: &str) -> Option<&AccountConfig> {
-        self.accounts
-            .iter()
-            .find(|a| a.email.eq_ignore_ascii_case(email))
-    }
-
     pub fn upsert_account(&mut self, account: AccountConfig) {
         if let Some(existing) = self
             .accounts

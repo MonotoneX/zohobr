@@ -43,10 +43,14 @@ pub fn build_tls_acceptor(tls: &TlsConfig, data_dir: &Path) -> Result<Option<Tls
         .context("failed to parse TLS key PEM")?
         .context("no private key found in TLS key PEM")?;
 
-    let server_config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .context("failed to build rustls ServerConfig")?;
+    let server_config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .context("failed to set TLS protocol versions")?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .context("failed to build rustls ServerConfig")?;
 
     Ok(Some(TlsAcceptor::from(Arc::new(server_config))))
 }

@@ -39,6 +39,7 @@ pub struct OAuthTokenPair {
     pub refresh_token: String,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct ZohoAccountInfo {
     #[serde(rename = "accountId")]
@@ -71,6 +72,7 @@ pub struct ZohoFolder {
     pub path: Option<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct ZohoMessageSummary {
     #[serde(rename = "messageId")]
@@ -130,6 +132,7 @@ pub struct ZohoMessageContent {
     pub content: Option<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct ZohoAttachmentMeta {
     #[serde(rename = "attachmentId")]
@@ -150,6 +153,7 @@ pub struct UploadedAttachment {
     pub attachment_name: String,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct OutboundAttachment {
     pub filename: String,
@@ -157,6 +161,7 @@ pub struct OutboundAttachment {
     pub bytes: Vec<u8>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct OutboundMail {
     pub from_address: String,
@@ -424,6 +429,7 @@ impl ZohoClient {
         Ok(env.data.content.unwrap_or_default())
     }
 
+    #[allow(dead_code)]
     pub async fn get_message_headers(&self, folder_id: &str, message_id: &str) -> Result<String> {
         let token = self.access_token().await?;
         let url = format!(

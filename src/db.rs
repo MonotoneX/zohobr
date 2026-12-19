@@ -11,6 +11,7 @@ pub struct Store {
     conn: Arc<Mutex<Connection>>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct FolderRow {
     pub id: i64,
@@ -23,6 +24,7 @@ pub struct FolderRow {
     pub next_uid: u32,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct MessageRow {
     pub id: i64,
@@ -68,6 +70,7 @@ pub enum OutboxOpKind {
     },
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct OutboxOpRow {
     pub id: i64,
