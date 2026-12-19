@@ -3,7 +3,22 @@ use std::net::SocketAddr;
 use anyhow::Result;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
+use imap_codec::CommandCodec;
+use imap_codec::decode::{CommandDecodeError, Decoder};
+use imap_codec::imap_types::IntoStatic;
+use imap_codec::imap_types::auth::AuthMechanism;
+use imap_codec::imap_types::command::{Command, CommandBody};
+use imap_codec::imap_types::core::{AString, LiteralMode};
+use imap_codec::imap_types::extensions::binary::LiteralOrLiteral8;
+use imap_codec::imap_types::fetch::{
+    MacroOrMessageDataItemNames, MessageDataItemName, Section,
+};
+use imap_codec::imap_types::flag::{Flag, StoreResponse, StoreType};
+use imap_codec::imap_types::mailbox::{ListMailbox, Mailbox};
+use imap_codec::imap_types::search::SearchKey;
+use imap_codec::imap_types::sequence::{SeqOrUid, Sequence, SequenceSet};
+use imap_codec::imap_types::status::StatusDataItemName;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
@@ -39,28 +54,23 @@ async fn handle_imap_tcp(
     tls: Option<TlsAcceptor>,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream);
-    write_line(
-        reader.get_mut(),
-        "* OK [CAPABILITY IMAP4rev1 STARTTLS AUTH=PLAIN IDLE MOVE UIDPLUS SPECIAL-USE] zohobr IMAP ready",
-    )
-    .await?;
+    let greeting = if tls.is_some() {
+        "* OK [CAPABILITY IMAP4rev1 STARTTLS AUTH=PLAIN SASL-IR IDLE MOVE UIDPLUS SPECIAL-USE NAMESPACE ID UNSELECT LITERAL+] zohobr IMAP ready"
+    } else {
+        "* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN SASL-IR IDLE MOVE UIDPLUS SPECIAL-USE NAMESPACE ID UNSELECT LITERAL+] zohobr IMAP ready"
+    };
+    write_line(reader.get_mut(), greeting).await?;
 
     let mut session = ImapSession::default();
-    let mut line = String::new();
+    let mut buf = Vec::new();
 
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
+        let Some(cmd) = read_command(&mut reader, &mut buf).await? else {
             return Ok(());
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            continue;
-        }
-        let parts: Vec<&str> = trimmed.splitn(3, ' ').collect();
-        if parts.len() >= 2 && parts[1].eq_ignore_ascii_case("STARTTLS") {
-            let tag = parts[0];
+        };
+
+        if matches!(cmd.body, CommandBody::StartTLS) {
+            let tag = cmd.tag.inner();
             if let Some(acceptor) = tls.clone() {
                 write_line(reader.get_mut(), &format!("{tag} OK Begin TLS negotiation now")).await?;
                 let tcp = reader.into_inner();
@@ -72,7 +82,7 @@ async fn handle_imap_tcp(
             }
         }
 
-        if handle_imap_command(&mut reader, &state, &mut session, trimmed, tls.is_some()).await? {
+        if handle_imap_command(&mut reader, &state, &mut session, cmd, tls.is_some()).await? {
             return Ok(());
         }
     }
@@ -85,20 +95,77 @@ async fn handle_imap_stream<S: AsyncRead + AsyncWrite + Unpin>(
     is_tls: bool,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream);
-    let mut line = String::new();
+    let mut buf = Vec::new();
 
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
+        let Some(cmd) = read_command(&mut reader, &mut buf).await? else {
+            return Ok(());
+        };
+        if handle_imap_command(&mut reader, &state, &mut session, cmd, !is_tls).await? {
+            return Ok(());
+        }
+    }
+}
+
+/// Read and decode one complete IMAP command (including any synchronizing literals) using `imap-codec`.
+async fn read_command<S: AsyncRead + AsyncWrite + Unpin>(
+    reader: &mut BufReader<S>,
+    buf: &mut Vec<u8>,
+) -> Result<Option<Command<'static>>> {
+    let codec = CommandCodec::default();
+    loop {
+        if !buf.is_empty() {
+            match codec.decode(buf) {
+                Ok((rem, cmd)) => {
+                    let owned = cmd.into_static();
+                    let consumed = buf.len() - rem.len();
+                    buf.drain(..consumed);
+                    return Ok(Some(owned));
+                }
+                Err(CommandDecodeError::LiteralFound { length, mode, .. }) => {
+                    if mode == LiteralMode::Sync {
+                        write_line(reader.get_mut(), "+ Ready for literal data").await?;
+                    }
+                    let len = length as usize;
+                    let start = buf.len();
+                    buf.resize(start + len, 0);
+                    reader.read_exact(&mut buf[start..]).await?;
+                    // Read the trailing line after the literal
+                    let n = reader.read_until(b'\n', buf).await?;
+                    if n == 0 {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                Err(CommandDecodeError::Incomplete) => {
+                    // Fall through to read another line
+                }
+                Err(CommandDecodeError::Failed) => {
+                    // Extract tag from the bad line if present, then discard line
+                    let line_end = buf
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map(|p| p + 1)
+                        .unwrap_or(buf.len());
+                    let bad_line = String::from_utf8_lossy(&buf[..line_end]).trim().to_string();
+                    buf.drain(..line_end);
+                    if !bad_line.is_empty() {
+                        warn!(line = %bad_line, "IMAP decode failed");
+                        let tag = bad_line.split_whitespace().next().unwrap_or("*");
+                        write_line(
+                            reader.get_mut(),
+                            &format!("{tag} BAD Could not parse IMAP command"),
+                        )
+                        .await?;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let n = reader.read_until(b'\n', buf).await?;
         if n == 0 {
-            return Ok(());
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            continue;
-        }
-        if handle_imap_command(&mut reader, &state, &mut session, trimmed, !is_tls).await? {
-            return Ok(());
+            return Ok(None);
         }
     }
 }
@@ -114,70 +181,65 @@ async fn handle_imap_command<S: AsyncRead + AsyncWrite + Unpin>(
     reader: &mut BufReader<S>,
     state: &BridgeState,
     session: &mut ImapSession,
-    line: &str,
+    cmd: Command<'static>,
     offer_starttls: bool,
 ) -> Result<bool> {
-    let mut parts = line.splitn(3, ' ');
-    let Some(tag) = parts.next() else {
-        return Ok(false);
-    };
-    let Some(cmd_raw) = parts.next() else {
-        write_line(reader.get_mut(), &format!("{tag} BAD Missing command")).await?;
-        return Ok(false);
-    };
-    let rest = parts.next().unwrap_or("");
-    let cmd = cmd_raw.to_ascii_uppercase();
-    if cmd != "LOGIN" && cmd != "AUTHENTICATE" {
-        debug!(tag, cmd = %cmd, rest, "IMAP <<<");
-    } else {
-        debug!(tag, cmd = %cmd, "IMAP <<< (redacted)");
-    }
+    let tag = cmd.tag.inner().to_string();
+    debug!(tag = %tag, cmd = cmd.name(), "IMAP <<<");
 
-    match cmd.as_str() {
-        "CAPABILITY" => {
+    match cmd.body {
+        CommandBody::Capability => {
             let caps = if offer_starttls {
-                "IMAP4rev1 STARTTLS AUTH=PLAIN IDLE MOVE UIDPLUS SPECIAL-USE NAMESPACE ID"
+                "IMAP4rev1 STARTTLS AUTH=PLAIN SASL-IR IDLE MOVE UIDPLUS SPECIAL-USE NAMESPACE ID UNSELECT LITERAL+"
             } else {
-                "IMAP4rev1 AUTH=PLAIN IDLE MOVE UIDPLUS SPECIAL-USE NAMESPACE ID"
+                "IMAP4rev1 AUTH=PLAIN SASL-IR IDLE MOVE UIDPLUS SPECIAL-USE NAMESPACE ID UNSELECT LITERAL+"
             };
             write_line(reader.get_mut(), &format!("* CAPABILITY {caps}")).await?;
             write_line(reader.get_mut(), &format!("{tag} OK CAPABILITY completed")).await?;
         }
-        "NAMESPACE" => {
+        CommandBody::Namespace => {
             write_line(reader.get_mut(), "* NAMESPACE ((\"\" \"/\")) NIL NIL").await?;
             write_line(reader.get_mut(), &format!("{tag} OK NAMESPACE completed")).await?;
         }
-        "ID" => {
-            write_line(reader.get_mut(), "* ID (\"name\" \"zohobr\" \"version\" \"0.1.0\")").await?;
+        CommandBody::Id { .. } => {
+            write_line(
+                reader.get_mut(),
+                "* ID (\"name\" \"zohobr\" \"version\" \"0.1.0\")",
+            )
+            .await?;
             write_line(reader.get_mut(), &format!("{tag} OK ID completed")).await?;
         }
-        "NOOP" => {
+        CommandBody::Enable { .. } => {
+            write_line(reader.get_mut(), "* ENABLED").await?;
+            write_line(reader.get_mut(), &format!("{tag} OK ENABLE completed")).await?;
+        }
+        CommandBody::Noop | CommandBody::Check => {
             if let Some(folder) = &session.selected {
                 let msgs = state.store.list_messages(folder.id)?;
                 write_line(reader.get_mut(), &format!("* {} EXISTS", msgs.len())).await?;
             }
-            write_line(reader.get_mut(), &format!("{tag} OK NOOP completed")).await?;
+            write_line(reader.get_mut(), &format!("{tag} OK completed")).await?;
         }
-        "LOGOUT" => {
+        CommandBody::Logout => {
             write_line(reader.get_mut(), "* BYE zohobr logging out").await?;
             write_line(reader.get_mut(), &format!("{tag} OK LOGOUT completed")).await?;
             return Ok(true);
         }
-        "LOGIN" => {
-            let tokens = parse_imap_tokens(rest);
-            if tokens.len() < 2 {
-                write_line(reader.get_mut(), &format!("{tag} BAD LOGIN requires user and pass"))
-                    .await?;
-            } else if let Some(rt) = state.authenticate(&tokens[0], &tokens[1]) {
+        CommandBody::Login { username, password } => {
+            let user = astring_to_string(&username);
+            let pass = astring_to_string(password.declassify());
+            if let Some(rt) = state.authenticate(&user, &pass) {
                 session.authed = Some(rt);
                 write_line(reader.get_mut(), &format!("{tag} OK LOGIN completed")).await?;
             } else {
                 write_line(reader.get_mut(), &format!("{tag} NO Authentication failed")).await?;
             }
         }
-        "AUTHENTICATE" => {
-            let tokens = parse_imap_tokens(rest);
-            if tokens.first().map(|s| s.eq_ignore_ascii_case("PLAIN")) != Some(true) {
+        CommandBody::Authenticate {
+            mechanism,
+            initial_response,
+        } => {
+            if !matches!(mechanism, AuthMechanism::Plain) {
                 write_line(
                     reader.get_mut(),
                     &format!("{tag} NO Unsupported SASL mechanism"),
@@ -185,15 +247,14 @@ async fn handle_imap_command<S: AsyncRead + AsyncWrite + Unpin>(
                 .await?;
                 return Ok(false);
             }
-            let b64_payload = if tokens.len() >= 2 {
-                tokens[1].clone()
+            let decoded = if let Some(ir) = initial_response {
+                ir.declassify().to_vec()
             } else {
                 write_line(reader.get_mut(), "+ ").await?;
                 let mut next = String::new();
                 reader.read_line(&mut next).await?;
-                next.trim().to_string()
+                B64.decode(next.trim().as_bytes()).unwrap_or_default()
             };
-            let decoded = B64.decode(b64_payload.as_bytes()).unwrap_or_default();
             let fields: Vec<&[u8]> = decoded.split(|b| *b == 0).collect();
             let (user, pass) = if fields.len() >= 3 {
                 (
@@ -210,156 +271,95 @@ async fn handle_imap_command<S: AsyncRead + AsyncWrite + Unpin>(
                 write_line(reader.get_mut(), &format!("{tag} NO Authentication failed")).await?;
             }
         }
-        "LIST" | "LSUB" => {
-            let Some(rt) = &session.authed else {
-                write_line(reader.get_mut(), &format!("{tag} NO Not authenticated")).await?;
-                return Ok(false);
-            };
-            let tokens = parse_imap_tokens(rest);
-            // Skip optional RFC 5258 selection options like `(SUBSCRIBED)`
-            let mut idx = 0;
-            if tokens.first().map(|t| t.starts_with('(')).unwrap_or(false) {
-                idx = 1;
-            }
-            let pattern = tokens.get(idx + 1).map(String::as_str).unwrap_or("*");
-            if pattern.is_empty() {
-                write_line(reader.get_mut(), "* LIST (\\Noselect) \"/\" \"\"").await?;
-            } else {
-                let folders = state.store.list_folders(&rt.config.email)?;
-                for f in folders {
-                    if imap_pattern_matches(pattern, &f.imap_name) {
-                        let attrs = match &f.special_use {
-                            Some(su) => format!("\\HasNoChildren {su}"),
-                            None => "\\HasNoChildren".to_string(),
-                        };
-                        write_line(
-                            reader.get_mut(),
-                            &format!("* {cmd} ({attrs}) \"/\" {}", quote_imap(&f.imap_name)),
-                        )
-                        .await?;
-                    }
-                }
-            }
-            write_line(reader.get_mut(), &format!("{tag} OK {cmd} completed")).await?;
+        CommandBody::List {
+            mailbox_wildcard, ..
+        } => {
+            handle_list(reader, state, session, &tag, "LIST", &mailbox_wildcard).await?;
         }
-        "STATUS" => {
+        CommandBody::Lsub {
+            mailbox_wildcard, ..
+        } => {
+            handle_list(reader, state, session, &tag, "LSUB", &mailbox_wildcard).await?;
+        }
+        CommandBody::Subscribe { .. } | CommandBody::Unsubscribe { .. } => {
+            if session.authed.is_none() {
+                write_line(reader.get_mut(), &format!("{tag} NO Not authenticated")).await?;
+            } else {
+                write_line(reader.get_mut(), &format!("{tag} OK completed")).await?;
+            }
+        }
+        CommandBody::Status {
+            mailbox,
+            item_names,
+        } => {
             let Some(rt) = &session.authed else {
                 write_line(reader.get_mut(), &format!("{tag} NO Not authenticated")).await?;
                 return Ok(false);
             };
-            let tokens = parse_imap_tokens(rest);
-            let Some(mailbox) = tokens.first() else {
-                write_line(reader.get_mut(), &format!("{tag} BAD Missing mailbox")).await?;
-                return Ok(false);
-            };
+            let mb_name = mailbox_to_string(&mailbox);
             let Some(folder) = state
                 .store
-                .get_folder_by_imap_name(&rt.config.email, mailbox)?
+                .get_folder_by_imap_name(&rt.config.email, &mb_name)?
             else {
                 write_line(reader.get_mut(), &format!("{tag} NO Mailbox not found")).await?;
                 return Ok(false);
             };
             let msgs = state.store.list_messages(folder.id)?;
             let unseen = msgs.iter().filter(|m| !m.seen).count();
-            let upper_rest = rest.to_ascii_uppercase();
             let mut items = Vec::new();
-            if upper_rest.contains("MESSAGES") {
-                items.push(format!("MESSAGES {}", msgs.len()));
-            }
-            if upper_rest.contains("RECENT") {
-                items.push("RECENT 0".to_string());
-            }
-            if upper_rest.contains("UIDNEXT") {
-                items.push(format!("UIDNEXT {}", folder.next_uid));
-            }
-            if upper_rest.contains("UIDVALIDITY") {
-                items.push(format!("UIDVALIDITY {}", folder.uid_validity));
-            }
-            if upper_rest.contains("UNSEEN") {
-                items.push(format!("UNSEEN {unseen}"));
+            for item in item_names.iter() {
+                match item {
+                    StatusDataItemName::Messages => items.push(format!("MESSAGES {}", msgs.len())),
+                    StatusDataItemName::Recent => items.push("RECENT 0".to_string()),
+                    StatusDataItemName::UidNext => items.push(format!("UIDNEXT {}", folder.next_uid)),
+                    StatusDataItemName::UidValidity => {
+                        items.push(format!("UIDVALIDITY {}", folder.uid_validity))
+                    }
+                    StatusDataItemName::Unseen => items.push(format!("UNSEEN {unseen}")),
+                    StatusDataItemName::Deleted => {
+                        let del = msgs.iter().filter(|m| m.deleted).count();
+                        items.push(format!("DELETED {del}"));
+                    }
+                    _ => {}
+                }
             }
             write_line(
                 reader.get_mut(),
-                &format!("* STATUS {} ({})", quote_imap(&folder.imap_name), items.join(" ")),
+                &format!(
+                    "* STATUS {} ({})",
+                    quote_imap(&folder.imap_name),
+                    items.join(" ")
+                ),
             )
             .await?;
             write_line(reader.get_mut(), &format!("{tag} OK STATUS completed")).await?;
         }
-        "SELECT" | "EXAMINE" => {
-            let Some(rt) = &session.authed else {
-                write_line(reader.get_mut(), &format!("{tag} NO Not authenticated")).await?;
-                return Ok(false);
-            };
-            let tokens = parse_imap_tokens(rest);
-            let Some(mailbox) = tokens.first() else {
-                write_line(reader.get_mut(), &format!("{tag} BAD Missing mailbox")).await?;
-                return Ok(false);
-            };
-            let Some(folder) = state
-                .store
-                .get_folder_by_imap_name(&rt.config.email, mailbox)?
-            else {
-                write_line(reader.get_mut(), &format!("{tag} NO Mailbox not found")).await?;
-                return Ok(false);
-            };
-            let msgs = state.store.list_messages(folder.id)?;
-            let first_unseen = msgs.iter().position(|m| !m.seen).map(|i| i + 1);
-            let ro = cmd == "EXAMINE";
-            session.selected = Some(folder.clone());
-            session.read_only = ro;
-
-            write_line(reader.get_mut(), &format!("* {} EXISTS", msgs.len())).await?;
-            write_line(reader.get_mut(), "* 0 RECENT").await?;
-            write_line(
-                reader.get_mut(),
-                "* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft)",
-            )
-            .await?;
-            write_line(
-                reader.get_mut(),
-                "* OK [PERMANENTFLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft \\*)]",
-            )
-            .await?;
-            write_line(
-                reader.get_mut(),
-                &format!("* OK [UIDVALIDITY {}]", folder.uid_validity),
-            )
-            .await?;
-            write_line(
-                reader.get_mut(),
-                &format!("* OK [UIDNEXT {}]", folder.next_uid),
-            )
-            .await?;
-            if let Some(seq) = first_unseen {
-                write_line(reader.get_mut(), &format!("* OK [UNSEEN {seq}]")).await?;
-            }
-            let mode = if ro { "READ-ONLY" } else { "READ-WRITE" };
-            write_line(reader.get_mut(), &format!("{tag} OK [{mode}] {cmd} completed")).await?;
+        CommandBody::Select { mailbox, .. } => {
+            handle_select(reader, state, session, &tag, &mailbox, false).await?;
         }
-        "CREATE" => {
+        CommandBody::Examine { mailbox, .. } => {
+            handle_select(reader, state, session, &tag, &mailbox, true).await?;
+        }
+        CommandBody::Create { mailbox } => {
             let Some(rt) = &session.authed else {
                 write_line(reader.get_mut(), &format!("{tag} NO Not authenticated")).await?;
                 return Ok(false);
             };
-            let tokens = parse_imap_tokens(rest);
-            let Some(mailbox) = tokens.first() else {
-                write_line(reader.get_mut(), &format!("{tag} BAD Missing mailbox")).await?;
-                return Ok(false);
-            };
+            let mb_name = mailbox_to_string(&mailbox);
             state.store.enqueue_op(
                 &rt.config.email,
                 &OutboxOpKind::CreateFolder {
-                    folder_name: mailbox.clone(),
+                    folder_name: mb_name,
                 },
             )?;
             write_line(reader.get_mut(), &format!("{tag} OK CREATE queued")).await?;
         }
-        "CLOSE" => {
+        CommandBody::Close | CommandBody::Unselect => {
             session.selected = None;
             session.read_only = false;
-            write_line(reader.get_mut(), &format!("{tag} OK CLOSE completed")).await?;
+            write_line(reader.get_mut(), &format!("{tag} OK completed")).await?;
         }
-        "EXPUNGE" => {
+        CommandBody::Expunge | CommandBody::ExpungeUid { .. } => {
             let (Some(rt), Some(folder)) = (&session.authed, &session.selected) else {
                 write_line(reader.get_mut(), &format!("{tag} NO No mailbox selected")).await?;
                 return Ok(false);
@@ -380,49 +380,127 @@ async fn handle_imap_command<S: AsyncRead + AsyncWrite + Unpin>(
             }
             write_line(reader.get_mut(), &format!("{tag} OK EXPUNGE completed")).await?;
         }
-        "UID" => {
-            let mut sub = rest.splitn(2, ' ');
-            let subcmd = sub.next().unwrap_or("").to_ascii_uppercase();
-            let subrest = sub.next().unwrap_or("");
-            handle_mailbox_op(reader, state, session, tag, &subcmd, subrest, true).await?;
+        CommandBody::Search { criteria, uid, .. } => {
+            let Some(folder) = &session.selected else {
+                write_line(reader.get_mut(), &format!("{tag} NO No mailbox selected")).await?;
+                return Ok(false);
+            };
+            let msgs = state.store.list_messages(folder.id)?;
+            let max_seq = msgs.len() as u32;
+            let max_uid = msgs.last().map(|m| m.uid).unwrap_or(0);
+            let mut hits = Vec::new();
+            for (idx, m) in msgs.iter().enumerate() {
+                let seq = (idx + 1) as u32;
+                let matched = criteria
+                    .as_ref()
+                    .iter()
+                    .all(|key| eval_search_key(key, m, seq, max_seq, max_uid));
+                if matched {
+                    hits.push(if uid { m.uid } else { seq });
+                }
+            }
+            let list = hits
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            if list.is_empty() {
+                write_line(reader.get_mut(), "* SEARCH").await?;
+            } else {
+                write_line(reader.get_mut(), &format!("* SEARCH {list}")).await?;
+            }
+            write_line(reader.get_mut(), &format!("{tag} OK SEARCH completed")).await?;
         }
-        "FETCH" | "STORE" | "SEARCH" | "MOVE" | "COPY" => {
-            handle_mailbox_op(reader, state, session, tag, &cmd, rest, false).await?;
+        CommandBody::Fetch {
+            sequence_set,
+            macro_or_item_names,
+            uid,
+            ..
+        } => {
+            handle_fetch(
+                reader,
+                state,
+                session,
+                &tag,
+                &sequence_set,
+                &macro_or_item_names,
+                uid,
+            )
+            .await?;
         }
-        "APPEND" => {
+        CommandBody::Store {
+            sequence_set,
+            kind,
+            response,
+            flags,
+            uid,
+            ..
+        } => {
+            handle_store(
+                reader,
+                state,
+                session,
+                &tag,
+                &sequence_set,
+                kind,
+                response,
+                &flags,
+                uid,
+            )
+            .await?;
+        }
+        CommandBody::Move {
+            sequence_set,
+            mailbox,
+            uid,
+        } => {
+            handle_move_or_copy(reader, state, session, &tag, &sequence_set, &mailbox, uid, true)
+                .await?;
+        }
+        CommandBody::Copy {
+            sequence_set,
+            mailbox,
+            uid,
+        } => {
+            handle_move_or_copy(
+                reader,
+                state,
+                session,
+                &tag,
+                &sequence_set,
+                &mailbox,
+                uid,
+                false,
+            )
+            .await?;
+        }
+        CommandBody::Append {
+            mailbox, message, ..
+        } => {
             let Some(rt) = &session.authed else {
                 write_line(reader.get_mut(), &format!("{tag} NO Not authenticated")).await?;
                 return Ok(false);
             };
-            // Parse literal size `{N}` at the end of the APPEND command line.
-            let literal_len = extract_literal_len(rest);
-            let tokens = parse_imap_tokens(rest);
-            let mailbox = tokens.first().map(String::as_str).unwrap_or("Drafts");
-            if let Some(len) = literal_len {
-                write_line(reader.get_mut(), "+ Ready for literal data").await?;
-                let mut buf = vec![0u8; len];
-                reader.read_exact(&mut buf).await?;
-                let mut trailing = String::new();
-                let _ = reader.read_line(&mut trailing).await?;
-
-                if mailbox.eq_ignore_ascii_case("Drafts") {
-                    if let Ok(mail) = parse_outbound_rfc822(
-                        &buf,
-                        &rt.config.email,
-                        &[],
-                        Some("saveDraft".to_string()),
-                    ) {
-                        if let Err(e) = rt.zoho.send_mail(&mail).await {
-                            warn!(account = %rt.config.email, error = %e, "saveDraft failed");
-                        }
+            let mb_name = mailbox_to_string(&mailbox);
+            let bytes: &[u8] = match &message {
+                LiteralOrLiteral8::Literal(l) => l.as_ref(),
+                LiteralOrLiteral8::Literal8(l) => l.data.as_ref(),
+            };
+            if mb_name.eq_ignore_ascii_case("Drafts") {
+                if let Ok(mail) = parse_outbound_rfc822(
+                    bytes,
+                    &rt.config.email,
+                    &[],
+                    Some("saveDraft".to_string()),
+                ) {
+                    if let Err(e) = rt.zoho.send_mail(&mail).await {
+                        warn!(account = %rt.config.email, error = %e, "saveDraft failed");
                     }
                 }
-                write_line(reader.get_mut(), &format!("{tag} OK APPEND completed")).await?;
-            } else {
-                write_line(reader.get_mut(), &format!("{tag} BAD Expected literal size")).await?;
             }
+            write_line(reader.get_mut(), &format!("{tag} OK APPEND completed")).await?;
         }
-        "IDLE" => {
+        CommandBody::Idle => {
             let Some(rt) = &session.authed else {
                 write_line(reader.get_mut(), &format!("{tag} NO Not authenticated")).await?;
                 return Ok(false);
@@ -452,22 +530,124 @@ async fn handle_imap_command<S: AsyncRead + AsyncWrite + Unpin>(
             }
             write_line(reader.get_mut(), &format!("{tag} OK IDLE terminated")).await?;
         }
-        _ => {
-            write_line(reader.get_mut(), &format!("{tag} BAD Unknown command {cmd}")).await?;
+        other => {
+            write_line(
+                reader.get_mut(),
+                &format!("{tag} NO Command {} not supported", other.name()),
+            )
+            .await?;
         }
     }
 
     Ok(false)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_mailbox_op<S: AsyncRead + AsyncWrite + Unpin>(
+async fn handle_list<S: AsyncRead + AsyncWrite + Unpin>(
+    reader: &mut BufReader<S>,
+    state: &BridgeState,
+    session: &ImapSession,
+    tag: &str,
+    verb: &str,
+    wildcard: &ListMailbox<'_>,
+) -> Result<()> {
+    let Some(rt) = &session.authed else {
+        write_line(reader.get_mut(), &format!("{tag} NO Not authenticated")).await?;
+        return Ok(());
+    };
+    let pattern = list_mailbox_to_string(wildcard);
+    if pattern.is_empty() {
+        write_line(
+            reader.get_mut(),
+            &format!("* {verb} (\\Noselect) \"/\" \"\""),
+        )
+        .await?;
+    } else {
+        let folders = state.store.list_folders(&rt.config.email)?;
+        for f in folders {
+            if imap_pattern_matches(&pattern, &f.imap_name) {
+                let attrs = match &f.special_use {
+                    Some(su) => format!("\\HasNoChildren {su}"),
+                    None => "\\HasNoChildren".to_string(),
+                };
+                write_line(
+                    reader.get_mut(),
+                    &format!("* {verb} ({attrs}) \"/\" {}", quote_imap(&f.imap_name)),
+                )
+                .await?;
+            }
+        }
+    }
+    write_line(reader.get_mut(), &format!("{tag} OK {verb} completed")).await?;
+    Ok(())
+}
+
+async fn handle_select<S: AsyncRead + AsyncWrite + Unpin>(
     reader: &mut BufReader<S>,
     state: &BridgeState,
     session: &mut ImapSession,
     tag: &str,
-    cmd: &str,
-    rest: &str,
+    mailbox: &Mailbox<'_>,
+    read_only: bool,
+) -> Result<()> {
+    let Some(rt) = &session.authed else {
+        write_line(reader.get_mut(), &format!("{tag} NO Not authenticated")).await?;
+        return Ok(());
+    };
+    let mb_name = mailbox_to_string(mailbox);
+    let Some(folder) = state
+        .store
+        .get_folder_by_imap_name(&rt.config.email, &mb_name)?
+    else {
+        write_line(reader.get_mut(), &format!("{tag} NO Mailbox not found")).await?;
+        return Ok(());
+    };
+    let msgs = state.store.list_messages(folder.id)?;
+    let first_unseen = msgs.iter().position(|m| !m.seen).map(|i| i + 1);
+    session.selected = Some(folder.clone());
+    session.read_only = read_only;
+
+    write_line(reader.get_mut(), &format!("* {} EXISTS", msgs.len())).await?;
+    write_line(reader.get_mut(), "* 0 RECENT").await?;
+    write_line(
+        reader.get_mut(),
+        "* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft)",
+    )
+    .await?;
+    write_line(
+        reader.get_mut(),
+        "* OK [PERMANENTFLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft \\*)]",
+    )
+    .await?;
+    write_line(
+        reader.get_mut(),
+        &format!("* OK [UIDVALIDITY {}]", folder.uid_validity),
+    )
+    .await?;
+    write_line(
+        reader.get_mut(),
+        &format!("* OK [UIDNEXT {}]", folder.next_uid),
+    )
+    .await?;
+    if let Some(seq) = first_unseen {
+        write_line(reader.get_mut(), &format!("* OK [UNSEEN {seq}]")).await?;
+    }
+    let mode = if read_only { "READ-ONLY" } else { "READ-WRITE" };
+    let verb = if read_only { "EXAMINE" } else { "SELECT" };
+    write_line(
+        reader.get_mut(),
+        &format!("{tag} OK [{mode}] {verb} completed"),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn handle_fetch<S: AsyncRead + AsyncWrite + Unpin>(
+    reader: &mut BufReader<S>,
+    state: &BridgeState,
+    session: &ImapSession,
+    tag: &str,
+    seq_set: &SequenceSet,
+    macro_or_items: &MacroOrMessageDataItemNames<'_>,
     by_uid: bool,
 ) -> Result<()> {
     let (Some(rt), Some(folder)) = (&session.authed, &session.selected) else {
@@ -475,306 +655,502 @@ async fn handle_mailbox_op<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(());
     };
     let msgs = state.store.list_messages(folder.id)?;
+    let max_id = if by_uid {
+        msgs.last().map(|m| m.uid).unwrap_or(0)
+    } else {
+        msgs.len() as u32
+    };
 
-    match cmd {
-        "SEARCH" => {
-            let upper = rest.to_ascii_uppercase();
-            let want_unseen = upper.contains("UNSEEN") || upper.contains("NOT SEEN");
-            let want_seen = !want_unseen && upper.contains("SEEN");
-            let want_not_flagged = upper.contains("UNFLAGGED") || upper.contains("NOT FLAGGED");
-            let want_flagged = !want_not_flagged && upper.contains("FLAGGED");
-            let want_not_deleted = upper.contains("UNDELETED") || upper.contains("NOT DELETED");
-            let want_deleted = !want_not_deleted && upper.contains("DELETED");
+    let items: Vec<MessageDataItemName<'_>> = match macro_or_items {
+        MacroOrMessageDataItemNames::Macro(m) => m.expand(),
+        MacroOrMessageDataItemNames::MessageDataItemNames(v) => v.clone(),
+    };
 
-            let mut hits = Vec::new();
-            for (idx, m) in msgs.iter().enumerate() {
-                let seq = (idx + 1) as u32;
-                let mut ok = true;
-                if want_unseen && m.seen {
-                    ok = false;
-                } else if want_seen && !m.seen {
-                    ok = false;
-                }
-                if want_not_flagged && m.flagged {
-                    ok = false;
-                } else if want_flagged && !m.flagged {
-                    ok = false;
-                }
-                if want_not_deleted && m.deleted {
-                    ok = false;
-                } else if want_deleted && !m.deleted {
-                    ok = false;
-                }
-                if ok {
-                    hits.push(if by_uid { m.uid } else { seq });
-                }
-            }
-            let list = hits
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(" ");
-            if list.is_empty() {
-                write_line(reader.get_mut(), "* SEARCH").await?;
-            } else {
-                write_line(reader.get_mut(), &format!("* SEARCH {list}")).await?;
-            }
-            write_line(reader.get_mut(), &format!("{tag} OK SEARCH completed")).await?;
+    for (idx, m) in msgs.iter().enumerate() {
+        let seq = (idx + 1) as u32;
+        let id = if by_uid { m.uid } else { seq };
+        if !seq_set_contains(seq_set, id, max_id) {
+            continue;
         }
-        "FETCH" => {
-            let mut parts = rest.splitn(2, ' ');
-            let seq_set = parts.next().unwrap_or("");
-            let items_orig = parts.next().unwrap_or("");
-            let items_raw = items_orig.to_ascii_uppercase();
-            let max_id = if by_uid {
-                msgs.last().map(|m| m.uid).unwrap_or(0)
-            } else {
-                msgs.len() as u32
-            };
-            let want_flags = items_raw.contains("FLAGS") || items_raw.contains("FAST") || items_raw.contains("ALL") || items_raw.contains("FULL");
-            let want_uid = by_uid || items_raw.contains("UID");
-            let want_size = items_raw.contains("RFC822.SIZE") || items_raw.contains("FAST") || items_raw.contains("ALL") || items_raw.contains("FULL");
-            let want_date = items_raw.contains("INTERNALDATE") || items_raw.contains("FAST") || items_raw.contains("ALL") || items_raw.contains("FULL");
-            let want_envelope = items_raw.contains("ENVELOPE") || items_raw.contains("ALL") || items_raw.contains("FULL");
-            let want_bodystructure = items_raw.contains("BODYSTRUCTURE") || items_raw.contains("FULL");
-            let want_body_full = items_raw.contains("BODY[]") || items_raw.contains("BODY.PEEK[]") || (items_raw.contains("RFC822") && !items_raw.contains("RFC822.SIZE") && !items_raw.contains("RFC822.HEADER"));
-            let want_header = items_raw.contains("HEADER");
-            let header_label = extract_header_fetch_label(items_orig);
-            let mark_seen = (items_raw.contains("BODY[]") || (items_raw.contains("RFC822") && !items_raw.contains("RFC822.SIZE") && !items_raw.contains("RFC822.HEADER")))
-                && !items_raw.contains("PEEK");
 
-            for (idx, m) in msgs.iter().enumerate() {
-                let seq = (idx + 1) as u32;
-                let id = if by_uid { m.uid } else { seq };
-                if !seq_set_contains(seq_set, id, max_id) {
-                    continue;
-                }
+        let mut parts: Vec<Vec<u8>> = Vec::new();
+        let mut include_uid = by_uid;
+        let mut mark_seen = false;
+        let mut raw_cache: Option<Vec<u8>> = None;
 
-                let mut resp_items: Vec<String> = Vec::new();
-                if want_uid {
-                    resp_items.push(format!("UID {}", m.uid));
+        for item in &items {
+            match item {
+                MessageDataItemName::Uid => {
+                    include_uid = true;
                 }
-                if want_flags {
-                    resp_items.push(format!("FLAGS ({})", format_flags(m)));
+                MessageDataItemName::Flags => {
+                    parts.push(format!("FLAGS ({})", format_flags(m)).into_bytes());
                 }
-                if want_date {
+                MessageDataItemName::InternalDate => {
                     let dt = DateTime::<Utc>::from_timestamp(m.received_ts, 0)
                         .unwrap_or_else(Utc::now);
-                    resp_items.push(format!(
-                        "INTERNALDATE \"{}\"",
-                        dt.format("%d-%b-%Y %H:%M:%S +0000")
-                    ));
+                    parts.push(
+                        format!(
+                            "INTERNALDATE \"{}\"",
+                            dt.format("%d-%b-%Y %H:%M:%S +0000")
+                        )
+                        .into_bytes(),
+                    );
                 }
-                if want_envelope {
-                    resp_items.push(format!("ENVELOPE {}", format_envelope(m)));
-                }
-                if want_bodystructure {
+                MessageDataItemName::Rfc822Size => {
                     let sz = m.raw_rfc822.as_ref().map(|r| r.len()).unwrap_or(m.size);
-                    resp_items.push(format!(
-                        "BODYSTRUCTURE (\"TEXT\" \"HTML\" (\"CHARSET\" \"UTF-8\") NIL NIL \"8BIT\" {sz} 1)"
-                    ));
+                    parts.push(format!("RFC822.SIZE {sz}").into_bytes());
                 }
-
-                let mut raw_opt: Option<Vec<u8>> = None;
-                if want_body_full {
-                    raw_opt = state.ensure_message_raw(rt, folder, m).await.ok();
+                MessageDataItemName::Envelope => {
+                    parts.push(format!("ENVELOPE {}", format_envelope(m)).into_bytes());
                 }
-
-                if want_size {
-                    let sz = raw_opt.as_ref().map(|r| r.len()).unwrap_or(m.size);
-                    resp_items.push(format!("RFC822.SIZE {sz}"));
-                }
-
-                if want_body_full {
-                    let bytes = raw_opt.unwrap_or_default();
-                    let label = if items_raw.contains("RFC822") && !items_raw.contains("BODY") {
-                        "RFC822"
+                MessageDataItemName::Body | MessageDataItemName::BodyStructure => {
+                    let sz = m.raw_rfc822.as_ref().map(|r| r.len()).unwrap_or(m.size);
+                    let name = if matches!(item, MessageDataItemName::BodyStructure) {
+                        "BODYSTRUCTURE"
                     } else {
-                        "BODY[]"
+                        "BODY"
                     };
-                    let prefix = format!("* {seq} FETCH ({} {label} {{{}}}\r\n", resp_items.join(" "), bytes.len());
-                    reader.get_mut().write_all(prefix.as_bytes()).await?;
-                    reader.get_mut().write_all(&bytes).await?;
-                    reader.get_mut().write_all(b")\r\n").await?;
-                    reader.get_mut().flush().await?;
-
-                    if mark_seen && !m.seen && !session.read_only {
-                        let _ = state
-                            .store
-                            .update_flags(folder.id, m.uid, Some(true), None, None, None, None);
-                        let _ = state.store.enqueue_op(
-                            &rt.config.email,
-                            &OutboxOpKind::SetSeen {
-                                zoho_message_id: m.zoho_message_id.clone(),
-                                seen: true,
-                            },
-                        );
-                    }
-                } else if want_header {
-                    let hdr_bytes = match &m.raw_rfc822 {
+                    parts.push(
+                        format!(
+                            "{name} (\"TEXT\" \"HTML\" (\"CHARSET\" \"UTF-8\") NIL NIL \"8BIT\" {sz} 1)"
+                        )
+                        .into_bytes(),
+                    );
+                }
+                MessageDataItemName::Rfc822Header => {
+                    let hdr = match &m.raw_rfc822 {
                         Some(raw) => extract_headers(raw).to_vec(),
                         None => synthesize_headers(m),
                     };
-                    let prefix = format!(
-                        "* {seq} FETCH ({} {header_label} {{{}}}\r\n",
-                        resp_items.join(" "),
-                        hdr_bytes.len()
-                    );
-                    reader.get_mut().write_all(prefix.as_bytes()).await?;
-                    reader.get_mut().write_all(&hdr_bytes).await?;
-                    reader.get_mut().write_all(b")\r\n").await?;
-                    reader.get_mut().flush().await?;
-                } else {
-                    write_line(
-                        reader.get_mut(),
-                        &format!("* {seq} FETCH ({})", resp_items.join(" ")),
-                    )
-                    .await?;
+                    parts.push(format_literal_item("RFC822.HEADER", &hdr));
                 }
-            }
-            write_line(reader.get_mut(), &format!("{tag} OK FETCH completed")).await?;
-        }
-        "STORE" => {
-            if session.read_only {
-                write_line(reader.get_mut(), &format!("{tag} NO Mailbox is read-only")).await?;
-                return Ok(());
-            }
-            let mut parts = rest.splitn(3, ' ');
-            let seq_set = parts.next().unwrap_or("");
-            let action = parts.next().unwrap_or("").to_ascii_uppercase();
-            let flags_raw = parts.next().unwrap_or("").to_ascii_uppercase();
-            let silent = action.contains(".SILENT");
-            let max_id = if by_uid {
-                msgs.last().map(|m| m.uid).unwrap_or(0)
-            } else {
-                msgs.len() as u32
-            };
-
-            let has_seen = flags_raw.contains("\\SEEN");
-            let has_flagged = flags_raw.contains("\\FLAGGED");
-            let has_answered = flags_raw.contains("\\ANSWERED");
-            let has_deleted = flags_raw.contains("\\DELETED");
-            let has_draft = flags_raw.contains("\\DRAFT");
-
-            for (idx, m) in msgs.iter().enumerate() {
-                let seq = (idx + 1) as u32;
-                let id = if by_uid { m.uid } else { seq };
-                if !seq_set_contains(seq_set, id, max_id) {
-                    continue;
-                }
-
-                let (seen, flagged, answered, deleted, draft) = if action.starts_with('+') {
-                    (
-                        has_seen.then_some(true),
-                        has_flagged.then_some(true),
-                        has_answered.then_some(true),
-                        has_deleted.then_some(true),
-                        has_draft.then_some(true),
-                    )
-                } else if action.starts_with('-') {
-                    (
-                        has_seen.then_some(false),
-                        has_flagged.then_some(false),
-                        has_answered.then_some(false),
-                        has_deleted.then_some(false),
-                        has_draft.then_some(false),
-                    )
-                } else {
-                    (
-                        Some(has_seen),
-                        Some(has_flagged),
-                        Some(has_answered),
-                        Some(has_deleted),
-                        Some(has_draft),
-                    )
-                };
-
-                if let Some(updated) = state
-                    .store
-                    .update_flags(folder.id, m.uid, seen, flagged, answered, deleted, draft)?
-                {
-                    if let Some(s) = seen {
-                        state.store.enqueue_op(
-                            &rt.config.email,
-                            &OutboxOpKind::SetSeen {
-                                zoho_message_id: updated.zoho_message_id.clone(),
-                                seen: s,
-                            },
-                        )?;
+                MessageDataItemName::Rfc822 | MessageDataItemName::Rfc822Text => {
+                    if raw_cache.is_none() {
+                        raw_cache = state.ensure_message_raw(rt, folder, m).await.ok();
                     }
-                    if let Some(f) = flagged {
-                        state.store.enqueue_op(
-                            &rt.config.email,
-                            &OutboxOpKind::SetFlagged {
-                                zoho_message_id: updated.zoho_message_id.clone(),
-                                flagged: f,
-                            },
-                        )?;
-                    }
-                    if !silent {
-                        write_line(
-                            reader.get_mut(),
-                            &format!(
-                                "* {seq} FETCH (UID {} FLAGS ({}))",
-                                updated.uid,
-                                format_flags(&updated)
-                            ),
-                        )
-                        .await?;
-                    }
+                    let full = raw_cache.as_deref().unwrap_or(&[]);
+                    let (label, data) = if matches!(item, MessageDataItemName::Rfc822Text) {
+                        ("RFC822.TEXT", extract_body_only(full))
+                    } else {
+                        ("RFC822", full)
+                    };
+                    parts.push(format_literal_item(label, data));
+                    mark_seen = true;
                 }
-            }
-            write_line(reader.get_mut(), &format!("{tag} OK STORE completed")).await?;
-        }
-        "MOVE" | "COPY" => {
-            let tokens = parse_imap_tokens(rest);
-            if tokens.len() < 2 {
-                write_line(reader.get_mut(), &format!("{tag} BAD Missing arguments")).await?;
-                return Ok(());
-            }
-            let seq_set = &tokens[0];
-            let dest_name = &tokens[1];
-            let Some(dest_folder) = state
-                .store
-                .get_folder_by_imap_name(&rt.config.email, dest_name)?
-            else {
-                write_line(reader.get_mut(), &format!("{tag} NO [TRYCREATE] Mailbox not found"))
-                    .await?;
-                return Ok(());
-            };
-            let max_id = if by_uid {
-                msgs.last().map(|m| m.uid).unwrap_or(0)
-            } else {
-                msgs.len() as u32
-            };
-            for (idx, m) in msgs.iter().enumerate() {
-                let seq = (idx + 1) as u32;
-                let id = if by_uid { m.uid } else { seq };
-                if !seq_set_contains(seq_set, id, max_id) {
-                    continue;
-                }
-                if cmd == "MOVE" {
-                    if let Some((moved, _new_uid)) =
-                        state.store.move_message_local(folder.id, m.uid, dest_folder.id)?
+                MessageDataItemName::BodyExt {
+                    section,
+                    partial,
+                    peek,
+                } => {
+                    if !peek {
+                        mark_seen = true;
+                    }
+                    let (section_label, data_vec) = match section {
+                        Some(Section::Header(_)) => {
+                            let hdr = match &m.raw_rfc822 {
+                                Some(raw) => extract_headers(raw).to_vec(),
+                                None => synthesize_headers(m),
+                            };
+                            ("HEADER".to_string(), hdr)
+                        }
+                        Some(Section::HeaderFields(_, fields)) => {
+                            let names: Vec<String> =
+                                fields.as_ref().iter().map(astring_to_string).collect();
+                            let hdr = match &m.raw_rfc822 {
+                                Some(raw) => extract_headers(raw).to_vec(),
+                                None => synthesize_headers(m),
+                            };
+                            let filtered = filter_headers(&hdr, &names, false);
+                            let label = format!("HEADER.FIELDS ({})", names.join(" "));
+                            (label, filtered)
+                        }
+                        Some(Section::HeaderFieldsNot(_, fields)) => {
+                            let names: Vec<String> =
+                                fields.as_ref().iter().map(astring_to_string).collect();
+                            let hdr = match &m.raw_rfc822 {
+                                Some(raw) => extract_headers(raw).to_vec(),
+                                None => synthesize_headers(m),
+                            };
+                            let filtered = filter_headers(&hdr, &names, true);
+                            let label = format!("HEADER.FIELDS.NOT ({})", names.join(" "));
+                            (label, filtered)
+                        }
+                        Some(Section::Text(_)) => {
+                            if raw_cache.is_none() {
+                                raw_cache = state.ensure_message_raw(rt, folder, m).await.ok();
+                            }
+                            let body = extract_body_only(raw_cache.as_deref().unwrap_or(&[]));
+                            ("TEXT".to_string(), body.to_vec())
+                        }
+                        Some(Section::Part(p)) => {
+                            if raw_cache.is_none() {
+                                raw_cache = state.ensure_message_raw(rt, folder, m).await.ok();
+                            }
+                            let label = p
+                                .0
+                                .as_ref()
+                                .iter()
+                                .map(|n| n.to_string())
+                                .collect::<Vec<_>>()
+                                .join(".");
+                            let body = extract_body_only(raw_cache.as_deref().unwrap_or(&[]));
+                            (label, body.to_vec())
+                        }
+                        Some(Section::Mime(p)) => {
+                            let label = format!(
+                                "{}.MIME",
+                                p.0.as_ref()
+                                    .iter()
+                                    .map(|n| n.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(".")
+                            );
+                            (
+                                label,
+                                b"Content-Type: text/html; charset=utf-8\r\n\r\n".to_vec(),
+                            )
+                        }
+                        None => {
+                            if raw_cache.is_none() {
+                                raw_cache = state.ensure_message_raw(rt, folder, m).await.ok();
+                            }
+                            (String::new(), raw_cache.clone().unwrap_or_default())
+                        }
+                    };
+
+                    let (full_label, slice): (String, &[u8]) = if let Some((offset, count)) =
+                        partial
                     {
-                        state.store.enqueue_op(
-                            &rt.config.email,
-                            &OutboxOpKind::MoveMessage {
-                                zoho_message_id: moved.zoho_message_id,
-                                dest_zoho_folder_id: dest_folder.zoho_folder_id.clone(),
-                            },
-                        )?;
-                    }
+                        let start = (*offset as usize).min(data_vec.len());
+                        let end = start.saturating_add(count.get() as usize).min(data_vec.len());
+                        (
+                            format!("BODY[{section_label}]<{offset}>"),
+                            &data_vec[start..end],
+                        )
+                    } else {
+                        (format!("BODY[{section_label}]"), &data_vec[..])
+                    };
+                    parts.push(format_literal_item(&full_label, slice));
                 }
+                _ => {}
             }
-            write_line(reader.get_mut(), &format!("{tag} OK {cmd} completed")).await?;
         }
-        _ => {
-            write_line(reader.get_mut(), &format!("{tag} BAD Unsupported command {cmd}")).await?;
+
+        if include_uid {
+            parts.insert(0, format!("UID {}", m.uid).into_bytes());
+        }
+
+        let w = reader.get_mut();
+        w.write_all(format!("* {seq} FETCH (").as_bytes()).await?;
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                w.write_all(b" ").await?;
+            }
+            w.write_all(part).await?;
+        }
+        w.write_all(b")\r\n").await?;
+        w.flush().await?;
+
+        if mark_seen && !m.seen && !session.read_only {
+            let _ = state
+                .store
+                .update_flags(folder.id, m.uid, Some(true), None, None, None, None);
+            let _ = state.store.enqueue_op(
+                &rt.config.email,
+                &OutboxOpKind::SetSeen {
+                    zoho_message_id: m.zoho_message_id.clone(),
+                    seen: true,
+                },
+            );
         }
     }
 
+    write_line(reader.get_mut(), &format!("{tag} OK FETCH completed")).await?;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_store<S: AsyncRead + AsyncWrite + Unpin>(
+    reader: &mut BufReader<S>,
+    state: &BridgeState,
+    session: &ImapSession,
+    tag: &str,
+    seq_set: &SequenceSet,
+    kind: StoreType,
+    response: StoreResponse,
+    flags: &[Flag<'_>],
+    by_uid: bool,
+) -> Result<()> {
+    let (Some(rt), Some(folder)) = (&session.authed, &session.selected) else {
+        write_line(reader.get_mut(), &format!("{tag} NO No mailbox selected")).await?;
+        return Ok(());
+    };
+    if session.read_only {
+        write_line(reader.get_mut(), &format!("{tag} NO Mailbox is read-only")).await?;
+        return Ok(());
+    }
+    let msgs = state.store.list_messages(folder.id)?;
+    let max_id = if by_uid {
+        msgs.last().map(|m| m.uid).unwrap_or(0)
+    } else {
+        msgs.len() as u32
+    };
+
+    let has_seen = flags.iter().any(|f| matches!(f, Flag::Seen));
+    let has_flagged = flags.iter().any(|f| matches!(f, Flag::Flagged));
+    let has_answered = flags.iter().any(|f| matches!(f, Flag::Answered));
+    let has_deleted = flags.iter().any(|f| matches!(f, Flag::Deleted));
+    let has_draft = flags.iter().any(|f| matches!(f, Flag::Draft));
+
+    for (idx, m) in msgs.iter().enumerate() {
+        let seq = (idx + 1) as u32;
+        let id = if by_uid { m.uid } else { seq };
+        if !seq_set_contains(seq_set, id, max_id) {
+            continue;
+        }
+
+        let (seen, flagged, answered, deleted, draft) = match kind {
+            StoreType::Add => (
+                has_seen.then_some(true),
+                has_flagged.then_some(true),
+                has_answered.then_some(true),
+                has_deleted.then_some(true),
+                has_draft.then_some(true),
+            ),
+            StoreType::Remove => (
+                has_seen.then_some(false),
+                has_flagged.then_some(false),
+                has_answered.then_some(false),
+                has_deleted.then_some(false),
+                has_draft.then_some(false),
+            ),
+            StoreType::Replace => (
+                Some(has_seen),
+                Some(has_flagged),
+                Some(has_answered),
+                Some(has_deleted),
+                Some(has_draft),
+            ),
+        };
+
+        if let Some(updated) = state
+            .store
+            .update_flags(folder.id, m.uid, seen, flagged, answered, deleted, draft)?
+        {
+            if let Some(s) = seen {
+                state.store.enqueue_op(
+                    &rt.config.email,
+                    &OutboxOpKind::SetSeen {
+                        zoho_message_id: updated.zoho_message_id.clone(),
+                        seen: s,
+                    },
+                )?;
+            }
+            if let Some(f) = flagged {
+                state.store.enqueue_op(
+                    &rt.config.email,
+                    &OutboxOpKind::SetFlagged {
+                        zoho_message_id: updated.zoho_message_id.clone(),
+                        flagged: f,
+                    },
+                )?;
+            }
+            if matches!(response, StoreResponse::Answer) {
+                write_line(
+                    reader.get_mut(),
+                    &format!(
+                        "* {seq} FETCH (UID {} FLAGS ({}))",
+                        updated.uid,
+                        format_flags(&updated)
+                    ),
+                )
+                .await?;
+            }
+        }
+    }
+
+    write_line(reader.get_mut(), &format!("{tag} OK STORE completed")).await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_move_or_copy<S: AsyncRead + AsyncWrite + Unpin>(
+    reader: &mut BufReader<S>,
+    state: &BridgeState,
+    session: &ImapSession,
+    tag: &str,
+    seq_set: &SequenceSet,
+    dest_mailbox: &Mailbox<'_>,
+    by_uid: bool,
+    is_move: bool,
+) -> Result<()> {
+    let (Some(rt), Some(folder)) = (&session.authed, &session.selected) else {
+        write_line(reader.get_mut(), &format!("{tag} NO No mailbox selected")).await?;
+        return Ok(());
+    };
+    let dest_name = mailbox_to_string(dest_mailbox);
+    let Some(dest_folder) = state
+        .store
+        .get_folder_by_imap_name(&rt.config.email, &dest_name)?
+    else {
+        write_line(
+            reader.get_mut(),
+            &format!("{tag} NO [TRYCREATE] Mailbox not found"),
+        )
+        .await?;
+        return Ok(());
+    };
+    let msgs = state.store.list_messages(folder.id)?;
+    let max_id = if by_uid {
+        msgs.last().map(|m| m.uid).unwrap_or(0)
+    } else {
+        msgs.len() as u32
+    };
+    for (idx, m) in msgs.iter().enumerate() {
+        let seq = (idx + 1) as u32;
+        let id = if by_uid { m.uid } else { seq };
+        if !seq_set_contains(seq_set, id, max_id) {
+            continue;
+        }
+        if is_move {
+            if let Some((moved, _new_uid)) =
+                state.store.move_message_local(folder.id, m.uid, dest_folder.id)?
+            {
+                state.store.enqueue_op(
+                    &rt.config.email,
+                    &OutboxOpKind::MoveMessage {
+                        zoho_message_id: moved.zoho_message_id,
+                        dest_zoho_folder_id: dest_folder.zoho_folder_id.clone(),
+                    },
+                )?;
+            }
+        }
+    }
+    let verb = if is_move { "MOVE" } else { "COPY" };
+    write_line(reader.get_mut(), &format!("{tag} OK {verb} completed")).await?;
+    Ok(())
+}
+
+fn eval_search_key(
+    key: &SearchKey<'_>,
+    m: &MessageRow,
+    seq: u32,
+    max_seq: u32,
+    max_uid: u32,
+) -> bool {
+    match key {
+        SearchKey::All => true,
+        SearchKey::And(keys) => keys
+            .as_ref()
+            .iter()
+            .all(|k| eval_search_key(k, m, seq, max_seq, max_uid)),
+        SearchKey::Or(a, b) => {
+            eval_search_key(a, m, seq, max_seq, max_uid)
+                || eval_search_key(b, m, seq, max_seq, max_uid)
+        }
+        SearchKey::Not(inner) => !eval_search_key(inner, m, seq, max_seq, max_uid),
+        SearchKey::SequenceSet(ss) => seq_set_contains(ss, seq, max_seq),
+        SearchKey::Uid(ss) => seq_set_contains(ss, m.uid, max_uid),
+        SearchKey::Seen => m.seen,
+        SearchKey::Unseen => !m.seen,
+        SearchKey::Flagged => m.flagged,
+        SearchKey::Unflagged => !m.flagged,
+        SearchKey::Deleted => m.deleted,
+        SearchKey::Undeleted => !m.deleted,
+        SearchKey::Answered => m.answered,
+        SearchKey::Unanswered => !m.answered,
+        SearchKey::Draft => m.draft,
+        SearchKey::Undraft => !m.draft,
+        SearchKey::Recent | SearchKey::New => false,
+        SearchKey::Old => true,
+        SearchKey::From(s) => contains_ci(&m.from_addr, &astring_to_string(s)),
+        SearchKey::To(s) => contains_ci(&m.to_addr, &astring_to_string(s)),
+        SearchKey::Cc(s) => contains_ci(&m.cc_addr, &astring_to_string(s)),
+        SearchKey::Subject(s) => contains_ci(&m.subject, &astring_to_string(s)),
+        SearchKey::Text(s) | SearchKey::Body(s) => {
+            let needle = astring_to_string(s);
+            contains_ci(&m.subject, &needle)
+                || contains_ci(&m.from_addr, &needle)
+                || contains_ci(&m.to_addr, &needle)
+        }
+        SearchKey::Larger(n) => m.size > (*n as usize),
+        SearchKey::Smaller(n) => m.size < (*n as usize),
+        SearchKey::Before(d) | SearchKey::SentBefore(d) => msg_date(m) < imap_naive_date(d),
+        SearchKey::On(d) | SearchKey::SentOn(d) => msg_date(m) == imap_naive_date(d),
+        SearchKey::Since(d) | SearchKey::SentSince(d) => msg_date(m) >= imap_naive_date(d),
+        _ => true,
+    }
+}
+
+fn msg_date(m: &MessageRow) -> NaiveDate {
+    DateTime::<Utc>::from_timestamp(m.received_ts, 0)
+        .unwrap_or_else(Utc::now)
+        .date_naive()
+}
+
+fn imap_naive_date(d: &imap_codec::imap_types::datetime::NaiveDate) -> NaiveDate {
+    *d.as_ref()
+}
+
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+fn seq_set_contains(seq_set: &SequenceSet, id: u32, max_id: u32) -> bool {
+    for seq in seq_set.0.as_ref() {
+        match seq {
+            Sequence::Single(v) => {
+                let target = match v {
+                    SeqOrUid::Value(n) => n.get(),
+                    SeqOrUid::Asterisk => max_id,
+                };
+                if id == target {
+                    return true;
+                }
+            }
+            Sequence::Range(a, b) => {
+                let start = match a {
+                    SeqOrUid::Value(n) => n.get(),
+                    SeqOrUid::Asterisk => max_id,
+                };
+                let end = match b {
+                    SeqOrUid::Value(n) => n.get(),
+                    SeqOrUid::Asterisk => max_id,
+                };
+                let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+                if id >= lo && id <= hi {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn astring_to_string(a: &AString<'_>) -> String {
+    String::from_utf8_lossy(a.as_ref()).to_string()
+}
+
+fn mailbox_to_string(m: &Mailbox<'_>) -> String {
+    match m {
+        Mailbox::Inbox => "INBOX".to_string(),
+        Mailbox::Other(other) => String::from_utf8_lossy(other.as_ref()).to_string(),
+    }
+}
+
+fn list_mailbox_to_string(m: &ListMailbox<'_>) -> String {
+    match m {
+        ListMailbox::Token(t) => String::from_utf8_lossy(t.as_ref()).to_string(),
+        ListMailbox::String(s) => String::from_utf8_lossy(s.as_ref()).to_string(),
+    }
+}
+
+fn format_literal_item(label: &str, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(label.len() + data.len() + 16);
+    out.extend_from_slice(format!("{label} {{{}}}\r\n", data.len()).as_bytes());
+    out.extend_from_slice(data);
+    out
 }
 
 fn format_flags(m: &MessageRow) -> String {
@@ -812,7 +1188,7 @@ fn format_envelope(m: &MessageRow) -> String {
         .message_id_header
         .as_deref()
         .map(quote_imap)
-        .unwrap_or_else(|| "NIL".to_string());
+        .unwrap_or_else(|| quote_imap(&format!("<{}@zohobr.local>", m.zoho_message_id)));
     format!("({date} {subj} {from} {from} {from} {to} {cc} NIL NIL {msg_id})")
 }
 
@@ -836,6 +1212,14 @@ fn extract_headers(raw: &[u8]) -> &[u8] {
     }
 }
 
+fn extract_body_only(raw: &[u8]) -> &[u8] {
+    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        &raw[pos + 4..]
+    } else {
+        raw
+    }
+}
+
 fn synthesize_headers(m: &MessageRow) -> Vec<u8> {
     let dt = DateTime::<Utc>::from_timestamp(m.received_ts, 0).unwrap_or_else(Utc::now);
     let msg_id = m
@@ -844,35 +1228,58 @@ fn synthesize_headers(m: &MessageRow) -> Vec<u8> {
         .unwrap_or_else(|| format!("<{}@zohobr.local>", m.zoho_message_id));
     let mut s = String::new();
     s.push_str(&format!("Date: {}\r\n", dt.to_rfc2822()));
-    s.push_str(&format!("From: {}\r\n", m.from_addr.replace(['\r', '\n'], " ")));
-    s.push_str(&format!("To: {}\r\n", m.to_addr.replace(['\r', '\n'], " ")));
+    s.push_str(&format!(
+        "From: {}\r\n",
+        m.from_addr.replace(['\r', '\n'], " ")
+    ));
+    s.push_str(&format!(
+        "To: {}\r\n",
+        m.to_addr.replace(['\r', '\n'], " ")
+    ));
     if !m.cc_addr.trim().is_empty() {
-        s.push_str(&format!("Cc: {}\r\n", m.cc_addr.replace(['\r', '\n'], " ")));
+        s.push_str(&format!(
+            "Cc: {}\r\n",
+            m.cc_addr.replace(['\r', '\n'], " ")
+        ));
     }
-    s.push_str(&format!("Subject: {}\r\n", m.subject.replace(['\r', '\n'], " ")));
-    s.push_str(&format!("Message-ID: {}\r\n", msg_id.replace(['\r', '\n'], " ")));
+    s.push_str(&format!(
+        "Subject: {}\r\n",
+        m.subject.replace(['\r', '\n'], " ")
+    ));
+    s.push_str(&format!(
+        "Message-ID: {}\r\n",
+        msg_id.replace(['\r', '\n'], " ")
+    ));
     s.push_str("\r\n");
     s.into_bytes()
 }
 
-fn extract_header_fetch_label(items_orig: &str) -> String {
-    let upper = items_orig.to_ascii_uppercase();
-    if upper.contains("RFC822.HEADER") {
-        return "RFC822.HEADER".to_string();
-    }
-    if let Some(start) = upper.find("BODY.PEEK[") {
-        if let Some(end_rel) = items_orig[start..].find(']') {
-            let section = &items_orig[start + "BODY.PEEK[".len()..start + end_rel];
-            return format!("BODY[{section}]");
+fn filter_headers(hdr: &[u8], wanted: &[String], invert: bool) -> Vec<u8> {
+    let text = String::from_utf8_lossy(hdr);
+    let mut out = String::new();
+    let mut keep_current = false;
+    for line in text.split("\r\n") {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if keep_current {
+                out.push_str(line);
+                out.push_str("\r\n");
+            }
+            continue;
+        }
+        if let Some((name, _)) = line.split_once(':') {
+            let matches = wanted.iter().any(|w| w.eq_ignore_ascii_case(name.trim()));
+            keep_current = if invert { !matches } else { matches };
+            if keep_current {
+                out.push_str(line);
+                out.push_str("\r\n");
+            }
         }
     }
-    if let Some(start) = upper.find("BODY[") {
-        if let Some(end_rel) = items_orig[start..].find(']') {
-            let section = &items_orig[start + "BODY[".len()..start + end_rel];
-            return format!("BODY[{section}]");
-        }
-    }
-    "BODY[HEADER]".to_string()
+    out.push_str("\r\n");
+    out.into_bytes()
 }
 
 fn quote_imap(s: &str) -> String {
@@ -880,86 +1287,11 @@ fn quote_imap(s: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-fn parse_imap_tokens(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let mut escape = false;
-
-    for ch in s.chars() {
-        if escape {
-            cur.push(ch);
-            escape = false;
-            continue;
-        }
-        if ch == '\\' && in_quotes {
-            escape = true;
-            continue;
-        }
-        if ch == '"' {
-            in_quotes = !in_quotes;
-            continue;
-        }
-        if ch.is_whitespace() && !in_quotes {
-            if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
-            }
-            continue;
-        }
-        cur.push(ch);
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
-fn extract_literal_len(s: &str) -> Option<usize> {
-    let start = s.rfind('{')?;
-    let end = s.rfind('}')?;
-    if end <= start {
-        return None;
-    }
-    let inner = s[start + 1..end].trim_end_matches('+');
-    inner.parse().ok()
-}
-
 fn imap_pattern_matches(pattern: &str, name: &str) -> bool {
     if pattern == "*" || pattern == "%" {
         return true;
     }
     pattern.eq_ignore_ascii_case(name)
-}
-
-fn seq_set_contains(seq_set: &str, id: u32, max_id: u32) -> bool {
-    for part in seq_set.split(',') {
-        let part = part.trim();
-        if let Some((a, b)) = part.split_once(':') {
-            let start = if a == "*" {
-                max_id
-            } else {
-                a.parse::<u32>().unwrap_or(0)
-            };
-            let end = if b == "*" {
-                max_id
-            } else {
-                b.parse::<u32>().unwrap_or(0)
-            };
-            let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
-            if id >= lo && id <= hi {
-                return true;
-            }
-        } else if part == "*" {
-            if id == max_id {
-                return true;
-            }
-        } else if let Ok(v) = part.parse::<u32>() {
-            if id == v {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 async fn write_line<W: AsyncWrite + Unpin>(w: &mut W, line: &str) -> Result<()> {
@@ -974,10 +1306,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seq_set_matching() {
-        assert!(seq_set_contains("1:5", 3, 10));
-        assert!(!seq_set_contains("1:5", 6, 10));
-        assert!(seq_set_contains("1,3,5:*", 9, 10));
-        assert!(seq_set_contains("*", 10, 10));
+    fn imap_codec_parses_search_not_deleted() {
+        let (_, cmd) = CommandCodec::default()
+            .decode(b"A1 UID SEARCH NOT DELETED\r\n")
+            .unwrap();
+        match cmd.body {
+            CommandBody::Search { criteria, uid, .. } => {
+                assert!(uid);
+                let msg = MessageRow {
+                    id: 1,
+                    account_email: "a@b.com".into(),
+                    folder_id: 1,
+                    uid: 42,
+                    zoho_message_id: "z1".into(),
+                    message_id_header: None,
+                    subject: "Hi".into(),
+                    from_addr: "x@y.com".into(),
+                    to_addr: "a@b.com".into(),
+                    cc_addr: String::new(),
+                    received_ts: 1700000000,
+                    size: 100,
+                    seen: false,
+                    flagged: false,
+                    answered: false,
+                    deleted: false,
+                    draft: false,
+                    raw_rfc822: None,
+                };
+                assert!(criteria
+                    .as_ref()
+                    .iter()
+                    .all(|k| eval_search_key(k, &msg, 1, 1, 42)));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

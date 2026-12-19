@@ -15,6 +15,7 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
 dirs = "6.0"
+imap-codec = { version = "2.0.0-alpha.10", features = ["starttls", "ext_id", "ext_namespace", "ext_list_extended", "quirk_crlf_relaxed", "quirk_id_empty_to_nil"] }
 keyring = { version = "3.6", features = ["sync-secret-service", "vendored"] }
 mail-parser = "0.11"
 rand = "0.9"
@@ -25,6 +26,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pemfile = "2.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+smtp-proto = "0.2.5"
 tokio = { version = "1.45", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 toml = "0.8"
