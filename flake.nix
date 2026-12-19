@@ -19,7 +19,7 @@
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = [ pkgs.pkg-config ];
-          buildInputs = [ pkgs.dbus ];
+          buildInputs = [ pkgs.dbus pkgs.sqlite ];
           meta = with pkgs.lib; {
             description = "Local IMAP/SMTP bridge for Zoho Mail";
             license = licenses.mit;
