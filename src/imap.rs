@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::db::{FolderRow, MessageRow, OutboxOpKind};
 use crate::mime::parse_outbound_rfc822;
@@ -127,6 +127,11 @@ async fn handle_imap_command<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let rest = parts.next().unwrap_or("");
     let cmd = cmd_raw.to_ascii_uppercase();
+    if cmd != "LOGIN" && cmd != "AUTHENTICATE" {
+        debug!(tag, cmd = %cmd, rest, "IMAP <<<");
+    } else {
+        debug!(tag, cmd = %cmd, "IMAP <<< (redacted)");
+    }
 
     match cmd.as_str() {
         "CAPABILITY" => {
@@ -211,7 +216,12 @@ async fn handle_imap_command<S: AsyncRead + AsyncWrite + Unpin>(
                 return Ok(false);
             };
             let tokens = parse_imap_tokens(rest);
-            let pattern = tokens.get(1).map(String::as_str).unwrap_or("*");
+            // Skip optional RFC 5258 selection options like `(SUBSCRIBED)`
+            let mut idx = 0;
+            if tokens.first().map(|t| t.starts_with('(')).unwrap_or(false) {
+                idx = 1;
+            }
+            let pattern = tokens.get(idx + 1).map(String::as_str).unwrap_or("*");
             if pattern.is_empty() {
                 write_line(reader.get_mut(), "* LIST (\\Noselect) \"/\" \"\"").await?;
             } else {
@@ -469,19 +479,30 @@ async fn handle_mailbox_op<S: AsyncRead + AsyncWrite + Unpin>(
     match cmd {
         "SEARCH" => {
             let upper = rest.to_ascii_uppercase();
+            let want_unseen = upper.contains("UNSEEN") || upper.contains("NOT SEEN");
+            let want_seen = !want_unseen && upper.contains("SEEN");
+            let want_not_flagged = upper.contains("UNFLAGGED") || upper.contains("NOT FLAGGED");
+            let want_flagged = !want_not_flagged && upper.contains("FLAGGED");
+            let want_not_deleted = upper.contains("UNDELETED") || upper.contains("NOT DELETED");
+            let want_deleted = !want_not_deleted && upper.contains("DELETED");
+
             let mut hits = Vec::new();
             for (idx, m) in msgs.iter().enumerate() {
                 let seq = (idx + 1) as u32;
                 let mut ok = true;
-                if upper.contains("UNSEEN") && m.seen {
+                if want_unseen && m.seen {
                     ok = false;
-                } else if upper.contains("SEEN") && !upper.contains("UNSEEN") && !m.seen {
-                    ok = false;
-                }
-                if upper.contains("FLAGGED") && !m.flagged {
+                } else if want_seen && !m.seen {
                     ok = false;
                 }
-                if upper.contains("DELETED") && !m.deleted {
+                if want_not_flagged && m.flagged {
+                    ok = false;
+                } else if want_flagged && !m.flagged {
+                    ok = false;
+                }
+                if want_not_deleted && m.deleted {
+                    ok = false;
+                } else if want_deleted && !m.deleted {
                     ok = false;
                 }
                 if ok {
@@ -515,6 +536,7 @@ async fn handle_mailbox_op<S: AsyncRead + AsyncWrite + Unpin>(
             let want_size = items_raw.contains("RFC822.SIZE") || items_raw.contains("FAST") || items_raw.contains("ALL") || items_raw.contains("FULL");
             let want_date = items_raw.contains("INTERNALDATE") || items_raw.contains("FAST") || items_raw.contains("ALL") || items_raw.contains("FULL");
             let want_envelope = items_raw.contains("ENVELOPE") || items_raw.contains("ALL") || items_raw.contains("FULL");
+            let want_bodystructure = items_raw.contains("BODYSTRUCTURE") || items_raw.contains("FULL");
             let want_body_full = items_raw.contains("BODY[]") || items_raw.contains("BODY.PEEK[]") || (items_raw.contains("RFC822") && !items_raw.contains("RFC822.SIZE") && !items_raw.contains("RFC822.HEADER"));
             let want_header = items_raw.contains("HEADER");
             let header_label = extract_header_fetch_label(items_orig);
@@ -545,6 +567,12 @@ async fn handle_mailbox_op<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 if want_envelope {
                     resp_items.push(format!("ENVELOPE {}", format_envelope(m)));
+                }
+                if want_bodystructure {
+                    let sz = m.raw_rfc822.as_ref().map(|r| r.len()).unwrap_or(m.size);
+                    resp_items.push(format!(
+                        "BODYSTRUCTURE (\"TEXT\" \"HTML\" (\"CHARSET\" \"UTF-8\") NIL NIL \"8BIT\" {sz} 1)"
+                    ));
                 }
 
                 let mut raw_opt: Option<Vec<u8>> = None;
