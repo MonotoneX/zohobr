@@ -131,12 +131,20 @@ async fn handle_imap_command<S: AsyncRead + AsyncWrite + Unpin>(
     match cmd.as_str() {
         "CAPABILITY" => {
             let caps = if offer_starttls {
-                "IMAP4rev1 STARTTLS AUTH=PLAIN IDLE MOVE UIDPLUS SPECIAL-USE"
+                "IMAP4rev1 STARTTLS AUTH=PLAIN IDLE MOVE UIDPLUS SPECIAL-USE NAMESPACE ID"
             } else {
-                "IMAP4rev1 AUTH=PLAIN IDLE MOVE UIDPLUS SPECIAL-USE"
+                "IMAP4rev1 AUTH=PLAIN IDLE MOVE UIDPLUS SPECIAL-USE NAMESPACE ID"
             };
             write_line(reader.get_mut(), &format!("* CAPABILITY {caps}")).await?;
             write_line(reader.get_mut(), &format!("{tag} OK CAPABILITY completed")).await?;
+        }
+        "NAMESPACE" => {
+            write_line(reader.get_mut(), "* NAMESPACE ((\"\" \"/\")) NIL NIL").await?;
+            write_line(reader.get_mut(), &format!("{tag} OK NAMESPACE completed")).await?;
+        }
+        "ID" => {
+            write_line(reader.get_mut(), "* ID (\"name\" \"zohobr\" \"version\" \"0.1.0\")").await?;
+            write_line(reader.get_mut(), &format!("{tag} OK ID completed")).await?;
         }
         "NOOP" => {
             if let Some(folder) = &session.selected {
@@ -495,7 +503,8 @@ async fn handle_mailbox_op<S: AsyncRead + AsyncWrite + Unpin>(
         "FETCH" => {
             let mut parts = rest.splitn(2, ' ');
             let seq_set = parts.next().unwrap_or("");
-            let items_raw = parts.next().unwrap_or("").to_ascii_uppercase();
+            let items_orig = parts.next().unwrap_or("");
+            let items_raw = items_orig.to_ascii_uppercase();
             let max_id = if by_uid {
                 msgs.last().map(|m| m.uid).unwrap_or(0)
             } else {
@@ -506,9 +515,10 @@ async fn handle_mailbox_op<S: AsyncRead + AsyncWrite + Unpin>(
             let want_size = items_raw.contains("RFC822.SIZE") || items_raw.contains("FAST") || items_raw.contains("ALL") || items_raw.contains("FULL");
             let want_date = items_raw.contains("INTERNALDATE") || items_raw.contains("FAST") || items_raw.contains("ALL") || items_raw.contains("FULL");
             let want_envelope = items_raw.contains("ENVELOPE") || items_raw.contains("ALL") || items_raw.contains("FULL");
-            let want_body_full = items_raw.contains("BODY[]") || items_raw.contains("BODY.PEEK[]") || items_raw.contains("RFC822") && !items_raw.contains("RFC822.SIZE");
+            let want_body_full = items_raw.contains("BODY[]") || items_raw.contains("BODY.PEEK[]") || (items_raw.contains("RFC822") && !items_raw.contains("RFC822.SIZE") && !items_raw.contains("RFC822.HEADER"));
             let want_header = items_raw.contains("HEADER");
-            let mark_seen = (items_raw.contains("BODY[]") || (items_raw.contains("RFC822") && !items_raw.contains("RFC822.SIZE")))
+            let header_label = extract_header_fetch_label(items_orig);
+            let mark_seen = (items_raw.contains("BODY[]") || (items_raw.contains("RFC822") && !items_raw.contains("RFC822.SIZE") && !items_raw.contains("RFC822.HEADER")))
                 && !items_raw.contains("PEEK");
 
             for (idx, m) in msgs.iter().enumerate() {
@@ -538,7 +548,7 @@ async fn handle_mailbox_op<S: AsyncRead + AsyncWrite + Unpin>(
                 }
 
                 let mut raw_opt: Option<Vec<u8>> = None;
-                if want_body_full || want_header {
+                if want_body_full {
                     raw_opt = state.ensure_message_raw(rt, folder, m).await.ok();
                 }
 
@@ -573,15 +583,17 @@ async fn handle_mailbox_op<S: AsyncRead + AsyncWrite + Unpin>(
                         );
                     }
                 } else if want_header {
-                    let raw = raw_opt.unwrap_or_default();
-                    let hdr_bytes = extract_headers(&raw);
+                    let hdr_bytes = match &m.raw_rfc822 {
+                        Some(raw) => extract_headers(raw).to_vec(),
+                        None => synthesize_headers(m),
+                    };
                     let prefix = format!(
-                        "* {seq} FETCH ({} BODY[HEADER] {{{}}}\r\n",
+                        "* {seq} FETCH ({} {header_label} {{{}}}\r\n",
                         resp_items.join(" "),
                         hdr_bytes.len()
                     );
                     reader.get_mut().write_all(prefix.as_bytes()).await?;
-                    reader.get_mut().write_all(hdr_bytes).await?;
+                    reader.get_mut().write_all(&hdr_bytes).await?;
                     reader.get_mut().write_all(b")\r\n").await?;
                     reader.get_mut().flush().await?;
                 } else {
@@ -794,6 +806,45 @@ fn extract_headers(raw: &[u8]) -> &[u8] {
     } else {
         raw
     }
+}
+
+fn synthesize_headers(m: &MessageRow) -> Vec<u8> {
+    let dt = DateTime::<Utc>::from_timestamp(m.received_ts, 0).unwrap_or_else(Utc::now);
+    let msg_id = m
+        .message_id_header
+        .clone()
+        .unwrap_or_else(|| format!("<{}@zohobr.local>", m.zoho_message_id));
+    let mut s = String::new();
+    s.push_str(&format!("Date: {}\r\n", dt.to_rfc2822()));
+    s.push_str(&format!("From: {}\r\n", m.from_addr.replace(['\r', '\n'], " ")));
+    s.push_str(&format!("To: {}\r\n", m.to_addr.replace(['\r', '\n'], " ")));
+    if !m.cc_addr.trim().is_empty() {
+        s.push_str(&format!("Cc: {}\r\n", m.cc_addr.replace(['\r', '\n'], " ")));
+    }
+    s.push_str(&format!("Subject: {}\r\n", m.subject.replace(['\r', '\n'], " ")));
+    s.push_str(&format!("Message-ID: {}\r\n", msg_id.replace(['\r', '\n'], " ")));
+    s.push_str("\r\n");
+    s.into_bytes()
+}
+
+fn extract_header_fetch_label(items_orig: &str) -> String {
+    let upper = items_orig.to_ascii_uppercase();
+    if upper.contains("RFC822.HEADER") {
+        return "RFC822.HEADER".to_string();
+    }
+    if let Some(start) = upper.find("BODY.PEEK[") {
+        if let Some(end_rel) = items_orig[start..].find(']') {
+            let section = &items_orig[start + "BODY.PEEK[".len()..start + end_rel];
+            return format!("BODY[{section}]");
+        }
+    }
+    if let Some(start) = upper.find("BODY[") {
+        if let Some(end_rel) = items_orig[start..].find(']') {
+            let section = &items_orig[start + "BODY[".len()..start + end_rel];
+            return format!("BODY[{section}]");
+        }
+    }
+    "BODY[HEADER]".to_string()
 }
 
 fn quote_imap(s: &str) -> String {
