@@ -114,8 +114,12 @@ pub fn parse_outbound_rfc822(
     };
 
     let subject = parsed.subject().unwrap_or("").to_string();
-    let (content, mail_format) = if let Some(html) = parsed.body_html(0) {
-        (html.into_owned(), "html".to_string())
+    let has_real_html = parsed.html_bodies().any(|p| p.is_text_html());
+    let (content, mail_format) = if has_real_html {
+        (
+            parsed.body_html(0).map(|s| s.into_owned()).unwrap_or_default(),
+            "html".to_string(),
+        )
     } else if let Some(text) = parsed.body_text(0) {
         (text.into_owned(), "plaintext".to_string())
     } else {
