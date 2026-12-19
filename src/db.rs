@@ -186,17 +186,34 @@ impl Store {
             .optional()?;
 
         if let Some(mut f) = existing {
-            if f.name != name || f.imap_name != imap_name || f.special_use.as_deref() != special_use
-            {
+            if f.name != name || f.special_use.as_deref() != special_use {
                 conn.execute(
-                    "UPDATE folders SET name = ?1, imap_name = ?2, special_use = ?3 WHERE id = ?4",
-                    params![name, imap_name, special_use, f.id],
+                    "UPDATE folders SET name = ?1, special_use = ?2 WHERE id = ?3",
+                    params![name, special_use, f.id],
                 )?;
                 f.name = name.to_string();
-                f.imap_name = imap_name.to_string();
                 f.special_use = special_use.map(str::to_string);
             }
             return Ok(f);
+        }
+
+        // Disambiguate if another zoho_folder_id already claimed this imap_name
+        // (e.g. Zoho's built-in Spam -> Junk colliding with a custom Junk folder).
+        let mut final_imap_name = imap_name.to_string();
+        let mut suffix = 2u32;
+        loop {
+            let taken: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM folders WHERE account_email = ?1 AND lower(imap_name) = lower(?2)",
+                    params![account_email, &final_imap_name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if taken.is_none() {
+                break;
+            }
+            final_imap_name = format!("{imap_name} ({suffix})");
+            suffix += 1;
         }
 
         let uid_validity = (Utc::now().timestamp() & 0x7fff_ffff) as u32;
@@ -204,7 +221,7 @@ impl Store {
         conn.execute(
             "INSERT INTO folders (account_email, zoho_folder_id, name, imap_name, special_use, uid_validity, next_uid)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
-            params![account_email, zoho_folder_id, name, imap_name, special_use, uid_validity],
+            params![account_email, zoho_folder_id, name, &final_imap_name, special_use, uid_validity],
         )?;
         let id = conn.last_insert_rowid();
         Ok(FolderRow {
@@ -212,7 +229,7 @@ impl Store {
             account_email: account_email.to_string(),
             zoho_folder_id: zoho_folder_id.to_string(),
             name: name.to_string(),
-            imap_name: imap_name.to_string(),
+            imap_name: final_imap_name,
             special_use: special_use.map(str::to_string),
             uid_validity,
             next_uid: 1,
