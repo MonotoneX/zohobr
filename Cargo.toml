@@ -1,0 +1,39 @@
+[package]
+name = "zohobr"
+version = "0.1.0"
+edition = "2024"
+description = "Local IMAP/SMTP bridge for Zoho Mail using the Zoho Mail REST API and OAuth 2.0"
+license = "MIT"
+
+[[bin]]
+name = "zohobr"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+dirs = "6.0"
+keyring = { version = "3.6", features = ["sync-secret-service", "vendored"] }
+mail-parser = "0.11"
+rand = "0.9"
+rcgen = "0.13"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+rusqlite = { version = "0.35", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.45", features = ["full"] }
+tokio-rustls = "0.26"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
+urlencoding = "2.1"
+uuid = { version = "1.16", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3.19"
